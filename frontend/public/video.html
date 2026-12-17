@@ -1,18 +1,210 @@
+
 <!doctype html>
 <html lang="en">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Deepfake Cinema preview</title>
+
+    <title>Deepfake Cinema | Experience</title>
+
     <link rel="stylesheet" href="/styles.css">
     <script src="/video.js" defer></script>
   </head>
+
   <body>
-    <main class="panel">
-      <p class="eyebrow">Film playback</p>
-      <h1>Your film</h1>
-      <video id="live-video" controls playsinline></video>
-      <p id="video-status" class="status" role="status" aria-live="polite">Loading preview…</p>
+
+    <!-- Header -->
+    <header class="app-header">
+      <span class="brand">Deepfake Cinema</span>
+      <span class="operator-label">Operator mode</span>
+    </header>
+
+    <main class="panel playback-panel">
+
+      <!-- Loading screen -->
+      <section id="loading-screen" class="loading-screen">
+
+        <p class="eyebrow">Preparing experience</p>
+
+        <div class="loading-icon" aria-hidden="true"></div>
+
+        <h1>Creating the movie.</h1>
+
+        <p>
+          The personalized deepfake movie is being generated.
+          Please keep this page open.
+        </p>
+
+        <div class="progress-section">
+
+          <div class="progress-header">
+            <span id="progress-label">Preparing movie...</span>
+            <strong id="progress-percentage">0%</strong>
+          </div>
+
+          <div
+            id="progress-track"
+            class="progress-track"
+            role="progressbar"
+            aria-label="Deepfake processing progress"
+            aria-valuemin="0"
+            aria-valuemax="100"
+          >
+            <div
+              id="progress-fill"
+              class="progress-fill"
+            ></div>
+          </div>
+
+          <p id="eta" class="eta">
+            Calculating remaining time...
+          </p>
+
+        </div>
+
+        <p class="notice">
+          Playback will become available when processing
+          is complete.
+        </p>
+
+      </section>
+
+      <!-- Movie playback -->
+      <section id="playback-screen" hidden>
+
+        <p class="eyebrow">Cinema experience</p>
+
+        <h1>The movie is ready.</h1>
+
+        <p class="intro">
+          The personalized movie has been generated.
+          Start playback when the participant is ready.
+        </p>
+
+        <video
+          id="live-video"
+          controls
+          playsinline
+          preload="metadata"
+          aria-label="Personalized deepfake movie"
+          hidden
+        ></video>
+
+        <div class="playback-actions">
+
+          <button id="play-button" type="button">
+            Play movie
+          </button>
+
+          <button
+            id="fullscreen-button"
+            class="secondary"
+            type="button"
+          >
+            Fullscreen
+          </button>
+
+          <a href="/" class="button secondary">
+            Back to setup
+          </a>
+
+        </div>
+
+      </section>
+
+      <!-- Finished experience -->
+      <section
+        id="finish-screen"
+        class="finish-screen"
+        hidden
+      >
+
+        <div class="finish-icon" aria-hidden="true">
+          &#10003;
+        </div>
+
+        <p class="eyebrow">Experience completed</p>
+
+        <h2>That's a wrap.</h2>
+
+        <p>
+          The participant has completed their
+          personalized cinema experience.
+        </p>
+
+        <p>
+          You can replay the movie or prepare
+          the installation for the next participant.
+        </p>
+
+        <div class="button-row">
+
+          <a href="/" class="button">
+            Start new experience
+          </a>
+
+          <button
+            id="replay-button"
+            class="secondary"
+            type="button"
+          >
+            Watch again
+          </button>
+
+        </div>
+
+      </section>
+
+      <!-- Error screen -->
+      <section
+        id="error-screen"
+        class="error-screen"
+        hidden
+      >
+
+        <p class="eyebrow">Something went wrong</p>
+
+        <h2>Unable to generate the movie.</h2>
+
+        <p id="error-message">
+          An error occurred during processing.
+          Return to the setup page and try again.
+        </p>
+
+        <div class="button-row">
+
+          <a href="/" class="button">
+            Return to setup
+          </a>
+
+        </div>
+
+      </section>
+
+      <!-- General status -->
+      <p
+        id="video-status"
+        class="status"
+        role="status"
+        aria-live="polite"
+      >
+        Preparing your cinema experience...
+      </p>
+
+      <!-- Technical information -->
+      <details>
+
+        <summary>Technical information & processing logs</summary>
+
+        <pre id="video-logs">Waiting for processing...</pre>
+
+      </details>
+
     </main>
+
+    <footer class="notice">
+      Deepfake Cinema · Interactive awareness experience
+    </footer>
+
   </body>
 </html>

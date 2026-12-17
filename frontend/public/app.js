@@ -1,360 +1,975 @@
+
 "use strict";
 
+// Interface elements
 const startButton = document.querySelector("#start");
-const uploadVideoButton = document.querySelector("#upload-video");
 const captureFaceButton = document.querySelector("#capture-face");
 const cancelButton = document.querySelector("#cancel");
+
 const statusElement = document.querySelector("#status");
 const logsElement = document.querySelector("#logs");
 const cameraStatus = document.querySelector("#camera-status");
+
 const preview = document.querySelector("#preview");
-const sourceFaceSelect = document.querySelector("#source-face-select");
-const existingFacePanel = document.querySelector("#existing-face-panel");
-const liveFacePanel = document.querySelector("#live-face-panel");
-const faceModeInputs = [...document.querySelectorAll('input[name="face-mode"]')];
-const videoSelect = document.querySelector("#video-select");
-const clipStartInput = document.querySelector("#clip-start");
-const clipEndInput = document.querySelector("#clip-end");
-const videoUploadInput = document.querySelector("#video-upload");
-const showVideoInput = document.querySelector("#show-video");
 const participantConsent = document.querySelector("#participant-consent");
+
+const photoContainer = document.querySelector("#photo-container");
+const capturedPhoto = document.querySelector("#captured-photo");
+
+// Camera settings
+const COUNTDOWN_SECONDS = 3;
+const DETECTION_INTERVAL = 100;
+
+const MIN_FACE_WIDTH = 0.18;
+const MIN_FACE_HEIGHT = 0.22;
+
+const CENTER_TOLERANCE_X = 0.15;
+const CENTER_TOLERANCE_Y = 0.18;
+
+// Application state
 let captureInProgress = false;
 let cancelRequested = false;
+let startInProgress = false;
+
 let processingState = "idle";
 let liveSourceFace = "";
+let activeStream = null;
+let checkingStatus = false;
+let backendAvailable = false;
 
-const stateLabels = {
-  idle: "Ready",
-  running: "Processing…",
-  succeeded: "Finished successfully",
-  failed: "Processing failed",
-};
+let photoPreviewUrl = null;
 
+// Face detection state
+let faceDetector = null;
+let latestDetections = [];
+let stableSince = null;
+let previousFace = null;
+
+// Create the camera container.
+const cameraContainer = document.createElement("div");
+
+Object.assign(cameraContainer.style, {
+  position: "relative",
+  width: "100%",
+  maxWidth: "640px",
+  margin: "16px auto",
+  overflow: "hidden",
+  borderRadius: "12px",
+});
+
+preview.parentNode.insertBefore(
+  cameraContainer,
+  preview
+);
+
+cameraContainer.appendChild(preview);
+
+Object.assign(preview.style, {
+  width: "100%",
+  height: "auto",
+  display: "block",
+  transform: "scaleX(-1)",
+});
+
+// Create the central face guide.
+const faceGuide = document.createElement("div");
+
+Object.assign(faceGuide.style, {
+  position: "absolute",
+  left: "50%",
+  top: "50%",
+  width: "40%",
+  height: "65%",
+  transform: "translate(-50%, -50%)",
+  border: "3px solid #ef4444",
+  borderRadius: "35%",
+  boxSizing: "border-box",
+  pointerEvents: "none",
+  boxShadow: "0 0 0 1000px rgba(0,0,0,0.30)",
+  transition: "border-color 0.2s",
+});
+
+cameraContainer.appendChild(faceGuide);
+
+// Create the countdown display.
+const countdownDisplay = document.createElement("div");
+
+Object.assign(countdownDisplay.style, {
+  position: "absolute",
+  left: "50%",
+  top: "50%",
+  transform: "translate(-50%, -50%)",
+  color: "#ffffff",
+  fontSize: "80px",
+  fontWeight: "bold",
+  textShadow: "0 2px 12px rgba(0,0,0,0.8)",
+  pointerEvents: "none",
+});
+
+cameraContainer.appendChild(countdownDisplay);
+
+cameraContainer.hidden = true;
+
+// Update the main status message.
+function setStatus(message, type = "") {
+  statusElement.textContent = message;
+
+  statusElement.className = type
+    ? `status ${type}`
+    : "status";
+}
+
+// Update the camera status message.
+function setCameraStatus(message, type = "") {
+  cameraStatus.textContent = message;
+
+  cameraStatus.className = type
+    ? `camera-status status ${type}`
+    : "camera-status";
+}
+
+// Remove the previous photo preview.
+function clearPhotoPreview() {
+  if (photoPreviewUrl) {
+    URL.revokeObjectURL(photoPreviewUrl);
+    photoPreviewUrl = null;
+  }
+
+  capturedPhoto.removeAttribute("src");
+  photoContainer.hidden = true;
+}
+
+// Display the captured photo.
+function showPhotoPreview(image) {
+  clearPhotoPreview();
+
+  photoPreviewUrl = URL.createObjectURL(image);
+
+  capturedPhoto.src = photoPreviewUrl;
+  photoContainer.hidden = false;
+}
+
+// Reset the selected photo.
+function resetPhoto() {
+  liveSourceFace = "";
+
+  clearPhotoPreview();
+
+  captureFaceButton.textContent = "Capture photo";
+}
+
+// Update interface buttons.
+function updateButtons() {
+  const busy =
+    captureInProgress ||
+    startInProgress ||
+    processingState === "running";
+
+  captureFaceButton.disabled =
+    busy ||
+    !participantConsent.checked ||
+    !backendAvailable;
+
+  startButton.disabled =
+    busy ||
+    !liveSourceFace ||
+    !participantConsent.checked ||
+    !backendAvailable;
+
+  participantConsent.disabled =
+    startInProgress ||
+    processingState === "running";
+
+  if (captureInProgress) {
+    captureFaceButton.textContent =
+      "Capturing photo...";
+
+  } else if (liveSourceFace) {
+    captureFaceButton.textContent =
+      "Retake photo";
+
+  } else {
+    captureFaceButton.textContent =
+      "Capture photo";
+  }
+
+  if (startInProgress) {
+    startButton.textContent =
+      "Starting experience...";
+
+  } else if (processingState === "running") {
+    startButton.textContent =
+      "Generating movie...";
+
+  } else {
+    startButton.textContent =
+      "Start cinema experience";
+  }
+}
+
+// Retrieve processing status.
 async function updateStatus() {
+  if (checkingStatus) {
+    return;
+  }
+
+  checkingStatus = true;
+
   try {
-    const response = await fetch("/api/status", { cache: "no-store" });
+    const response = await fetch("/api/status", {
+      cache: "no-store",
+    });
+
     if (!response.ok) {
-      throw new Error(`Status request failed (${response.status}).`);
+      throw new Error(
+        `Status request failed (${response.status}).`
+      );
     }
+
     const status = await response.json();
+
+    const previousState = processingState;
+    const wasAvailable = backendAvailable;
+
+    backendAvailable = true;
     processingState = status.state;
-    if (!captureInProgress && status.state !== "idle") {
-      statusElement.textContent = stateLabels[status.state] || status.state;
-    }
-    const runInProgress = captureInProgress || status.state === "running";
-    startButton.disabled = runInProgress;
-    captureFaceButton.disabled = runInProgress || captureInProgress;
-    uploadVideoButton.disabled = runInProgress;
-    logsElement.textContent = status.logs.length ? status.logs.join("\n") : "No output yet.";
-    logsElement.scrollTop = logsElement.scrollHeight;
-  } catch (error) {
-    if (!captureInProgress) {
-      statusElement.textContent = error.message;
-    }
-  }
-}
 
-async function loadVideoOptions() {
-  try {
-    const response = await fetch("/api/videos", { cache: "no-store" });
-    if (!response.ok) {
-      throw new Error(`Could not load videos (${response.status}).`);
-    }
-    const result = await response.json();
-    const items = result.videos || [];
-    const firstName = items[0]?.name || "movie.mp4";
-    const currentValue = videoSelect.value || localStorage.getItem("deepfake-selected-video") || firstName;
-    videoSelect.innerHTML = "";
-    for (const item of items) {
-      const option = document.createElement("option");
-      option.value = item.name;
-      option.textContent = item.name;
-      if (item.name === currentValue) {
-        option.selected = true;
-      }
-      videoSelect.append(option);
-    }
-    if (!items.some((item) => item.name === currentValue)) {
-      const fallback = document.createElement("option");
-      fallback.value = firstName;
-      fallback.textContent = firstName;
-      fallback.selected = true;
-      videoSelect.append(fallback);
-    }
-    localStorage.setItem("deepfake-selected-video", videoSelect.value || firstName);
-  } catch (error) {
-    const fallback = document.createElement("option");
-    fallback.value = "movie.mp4";
-    fallback.textContent = "movie.mp4";
-    videoSelect.append(fallback);
-    statusElement.textContent = error.message;
-  }
-}
+    if (!captureInProgress && !startInProgress) {
+      if (processingState === "running") {
+        setStatus(
+          "A movie is currently being generated. " +
+          "Please wait until processing is complete."
+        );
 
-async function loadSourceFaces() {
-  try {
-    const response = await fetch("/api/faces", { cache: "no-store" });
-    if (!response.ok) {
-      throw new Error(`Could not load source faces (${response.status}).`);
-    }
-    const result = await response.json();
-    const faces = result.faces || [];
-    const currentValue = sourceFaceSelect.value;
-    sourceFaceSelect.innerHTML = "";
-    for (const face of faces) {
-      const option = document.createElement("option");
-      option.value = face.sourceFace;
-      option.textContent = face.name;
-      sourceFaceSelect.append(option);
-    }
-    if (currentValue && faces.some((face) => face.sourceFace === currentValue)) {
-      sourceFaceSelect.value = currentValue;
-    }
-    if (!faces.length) {
-      const option = document.createElement("option");
-      option.value = "";
-      option.textContent = "No saved face photos";
-      sourceFaceSelect.append(option);
-    }
-  } catch (error) {
-    sourceFaceSelect.innerHTML = "";
-    const option = document.createElement("option");
-    option.value = "";
-    option.textContent = "Could not load source faces";
-    sourceFaceSelect.append(option);
-    statusElement.textContent = error.message;
-  }
-}
+      } else if (
+        previousState !== processingState ||
+        !wasAvailable
+      ) {
+        if (liveSourceFace && participantConsent.checked) {
+          setStatus(
+            "Photo ready. You can start the experience.",
+            "success"
+          );
 
-function selectedFaceMode() {
-  return faceModeInputs.find((input) => input.checked)?.value || "existing";
-}
+        } else if (participantConsent.checked) {
+          setStatus(
+            "Consent confirmed. Capture a photo to continue."
+          );
 
-function updateFaceMode() {
-  const liveMode = selectedFaceMode() === "live";
-  existingFacePanel.hidden = liveMode;
-  liveFacePanel.hidden = !liveMode;
-  if (!liveMode) {
-    preview.hidden = true;
-  }
-}
-
-for (const input of faceModeInputs) {
-  input.addEventListener("change", updateFaceMode);
-}
-
-videoSelect.addEventListener("change", () => {
-  localStorage.setItem("deepfake-selected-video", videoSelect.value || "movie.mp4");
-});
-
-async function uploadSelectedVideo() {
-  const file = videoUploadInput.files[0];
-  if (!file) {
-    statusElement.textContent = "Choose a video file before uploading it.";
-    return;
-  }
-  try {
-    statusElement.textContent = `Uploading ${file.name}…`;
-    const response = await fetch("/api/upload", {
-      method: "POST",
-      headers: {
-        "content-type": file.type || "video/mp4",
-        "x-filename": file.name,
-      },
-      body: file,
-    });
-    const result = await response.json();
-    if (!response.ok) {
-      throw new Error(result.error || `Upload failed (${response.status}).`);
-    }
-    await loadVideoOptions();
-    videoSelect.value = result.name;
-    localStorage.setItem("deepfake-selected-video", result.name);
-    statusElement.textContent = `${result.name} was added to the input folder.`;
-    videoUploadInput.value = "";
-  } catch (error) {
-    statusElement.textContent = error.message;
-  }
-}
-
-uploadVideoButton.addEventListener("click", uploadSelectedVideo);
-captureFaceButton.addEventListener("click", async () => {
-  if (!participantConsent.checked) {
-    statusElement.textContent = "Confirm participant consent before capturing a face.";
-    return;
-  }
-  captureInProgress = true;
-  cancelRequested = false;
-  captureFaceButton.disabled = true;
-  cancelButton.hidden = false;
-  cancelButton.disabled = false;
-  preview.hidden = false;
-  cameraStatus.textContent = "Requesting camera access…";
-  statusElement.textContent = "Starting camera capture…";
-  let stream;
-  try {
-    if (!navigator.mediaDevices?.getUserMedia) {
-      throw new Error("Camera access requires HTTPS or localhost in a supported browser.");
-    }
-    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: "user" } });
-    if (cancelRequested) {
-      return;
-    }
-    preview.srcObject = stream;
-    await preview.play();
-    for (let seconds = 3; seconds > 0; seconds -= 1) {
-      cameraStatus.textContent = `Camera is on. Capturing in ${seconds}…`;
-      statusElement.textContent = `Capturing in ${seconds}…`;
-      await wait(1000);
-      if (cancelRequested) {
-        return;
+        } else {
+          setStatus(
+            "Give participant consent to begin."
+          );
+        }
       }
     }
-    cameraStatus.textContent = "Capturing face…";
-    const image = await captureJpeg(stream);
-    stream = null;
-    const response = await fetch("/api/capture", {
-      method: "POST",
-      headers: { "content-type": "image/jpeg", "x-participant-consent": "true" },
-      body: image,
-    });
-    const result = await response.json();
-    if (!response.ok) {
-      throw new Error(result.error || `Could not save the face (${response.status}).`);
-    }
-    await loadSourceFaces();
-    sourceFaceSelect.value = result.sourceFace;
-    liveSourceFace = result.sourceFace;
-    cameraStatus.textContent = `${result.name} captured and saved locally.`;
-    statusElement.textContent = "Live photo ready. Configure the film and scene, then start.";
+
+    logsElement.textContent = status.logs?.length
+      ? status.logs.join("\n")
+      : "No processing started yet.";
+
+    logsElement.scrollTop =
+      logsElement.scrollHeight;
+
   } catch (error) {
-    statusElement.textContent = error.message;
-    cameraStatus.textContent = "Camera capture failed.";
+    backendAvailable = false;
+
+    if (!captureInProgress && !startInProgress) {
+      setStatus(
+        "Connection to the cinema server was lost. " +
+        "Trying to reconnect...",
+        "error"
+      );
+    }
+
   } finally {
-    if (stream) {
-      stopCamera(stream);
-    }
-    preview.hidden = true;
-    captureInProgress = false;
-    cancelButton.hidden = true;
-    cancelButton.disabled = false;
-    captureFaceButton.disabled = processingState === "running";
-    if (cancelRequested) {
-      cameraStatus.textContent = "Capture cancelled. Camera is off.";
-      statusElement.textContent = "Capture cancelled.";
-    }
-    await updateStatus();
+    checkingStatus = false;
+    updateButtons();
   }
-});
-
-function stopCamera(stream) {
-  for (const track of stream.getTracks()) {
-    track.stop();
-  }
-  preview.srcObject = null;
 }
 
+// Wait for a specified duration.
 function wait(milliseconds) {
-  return new Promise((resolve) => window.setTimeout(resolve, milliseconds));
-}
-
-async function captureJpeg(stream) {
-  const width = preview.videoWidth;
-  const height = preview.videoHeight;
-  if (!width || !height) {
-    throw new Error("The camera did not provide a usable video frame.");
-  }
-
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  const context = canvas.getContext("2d");
-  if (!context) {
-    throw new Error("Could not prepare an image canvas for the camera snapshot.");
-  }
-  context.drawImage(preview, 0, 0, width, height);
-  stopCamera(stream);
-
-  return new Promise((resolve, reject) => {
-    canvas.toBlob((blob) => {
-      if (blob) {
-        resolve(blob);
-      } else {
-        reject(new Error("Could not capture a JPEG from the camera."));
-      }
-    }, "image/jpeg", 0.92);
+  return new Promise((resolve) => {
+    window.setTimeout(resolve, milliseconds);
   });
 }
 
-cancelButton.addEventListener("click", () => {
-  cancelRequested = true;
-  cameraStatus.textContent = "Cancelling camera capture…";
-  cancelButton.disabled = true;
+// Stop the camera.
+function stopCamera() {
+  if (activeStream) {
+    for (const track of activeStream.getTracks()) {
+      track.stop();
+    }
+
+    activeStream = null;
+  }
+
+  preview.srcObject = null;
+  preview.hidden = true;
+  cameraContainer.hidden = true;
+
+  countdownDisplay.textContent = "";
+
+  latestDetections = [];
+  stableSince = null;
+  previousFace = null;
+}
+
+// Initialize MediaPipe.
+async function initializeFaceDetector() {
+  if (faceDetector) {
+    return;
+  }
+
+  if (typeof FaceDetection === "undefined") {
+    throw new Error(
+      "Face detection could not be loaded. " +
+      "Check the internet connection and refresh the page."
+    );
+  }
+
+  const detector = new FaceDetection({
+    locateFile: (file) => {
+      return (
+        "https://cdn.jsdelivr.net/npm/" +
+        "@mediapipe/face_detection@0.4/" +
+        file
+      );
+    },
+  });
+
+  detector.setOptions({
+    model: "short",
+    minDetectionConfidence: 0.7,
+  });
+
+  detector.onResults((results) => {
+    latestDetections = results.detections || [];
+  });
+
+  await detector.initialize();
+
+  faceDetector = detector;
+}
+
+// Select a sufficiently large, central face.
+function selectCentralFace(detections) {
+  const candidates = detections
+    .map((detection) => detection.boundingBox)
+    .filter(Boolean)
+    .filter((box) => {
+      const centeredX =
+        Math.abs(box.xCenter - 0.5) <=
+        CENTER_TOLERANCE_X;
+
+      const centeredY =
+        Math.abs(box.yCenter - 0.5) <=
+        CENTER_TOLERANCE_Y;
+
+      const largeEnough =
+        box.width >= MIN_FACE_WIDTH &&
+        box.height >= MIN_FACE_HEIGHT;
+
+      return centeredX && centeredY && largeEnough;
+    });
+
+  if (candidates.length > 1) {
+    return {
+      face: null,
+      message:
+        "Only one participant should be inside the frame.",
+    };
+  }
+
+  if (candidates.length === 0) {
+    return {
+      face: null,
+      message:
+        "Position the participant's face inside the frame.",
+    };
+  }
+
+  return {
+    face: candidates[0],
+    message: "Face correctly positioned.",
+  };
+}
+
+// Check whether the face has moved significantly.
+function faceMoved(previous, current) {
+  if (!previous) {
+    return false;
+  }
+
+  return (
+    Math.abs(previous.xCenter - current.xCenter) > 0.06 ||
+    Math.abs(previous.yCenter - current.yCenter) > 0.06 ||
+    Math.abs(previous.width - current.width) > 0.08 ||
+    Math.abs(previous.height - current.height) > 0.08
+  );
+}
+
+// Reset the countdown.
+function resetCountdown(message) {
+  stableSince = null;
+  previousFace = null;
+
+  countdownDisplay.textContent = "";
+
+  faceGuide.style.borderColor = "#ef4444";
+
+  setCameraStatus(message);
+  setStatus(message);
+}
+
+// Capture the selected face from the detected frame.
+async function captureJpeg(face, frame) {
+  const width = frame.width;
+  const height = frame.height;
+
+  if (!width || !height || !face) {
+    throw new Error("No usable face was detected.");
+  }
+
+  const centerX = face.xCenter * width;
+  const centerY = face.yCenter * height;
+
+  const cropSize = Math.min(
+    Math.max(
+      face.width * width,
+      face.height * height
+    ) * 1.8,
+    width,
+    height
+  );
+
+  const cropX = Math.max(
+    0,
+    Math.min(
+      centerX - cropSize / 2,
+      width - cropSize
+    )
+  );
+
+  const cropY = Math.max(
+    0,
+    Math.min(
+      centerY - cropSize / 2,
+      height - cropSize
+    )
+  );
+
+  const canvas = document.createElement("canvas");
+
+  canvas.width = 512;
+  canvas.height = 512;
+
+  const context = canvas.getContext("2d");
+
+  if (!context) {
+    throw new Error("Could not prepare the photo.");
+  }
+
+  context.drawImage(
+    frame,
+    cropX,
+    cropY,
+    cropSize,
+    cropSize,
+    0,
+    0,
+    512,
+    512
+  );
+
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(
+      (blob) => {
+        if (blob) {
+          resolve(blob);
+
+        } else {
+          reject(
+            new Error("Could not capture the photo.")
+          );
+        }
+      },
+      "image/jpeg",
+      0.95
+    );
+  });
+}
+
+// Detect faces until one is correctly positioned
+// for three consecutive seconds.
+async function waitForCorrectFace() {
+  const frame = document.createElement("canvas");
+
+  frame.width = preview.videoWidth;
+  frame.height = preview.videoHeight;
+
+  const context = frame.getContext("2d");
+
+  if (!context || !frame.width || !frame.height) {
+    throw new Error("Camera frame is unavailable.");
+  }
+
+  while (
+    !cancelRequested &&
+    participantConsent.checked &&
+    activeStream
+  ) {
+    if (preview.readyState < 2) {
+      await wait(DETECTION_INTERVAL);
+      continue;
+    }
+
+    context.drawImage(
+      preview,
+      0,
+      0,
+      frame.width,
+      frame.height
+    );
+
+    latestDetections = [];
+
+    await faceDetector.send({
+      image: frame,
+    });
+
+    if (
+      cancelRequested ||
+      !participantConsent.checked ||
+      !activeStream
+    ) {
+      return null;
+    }
+
+    const selection =
+      selectCentralFace(latestDetections);
+
+    const face = selection.face;
+
+    if (!face) {
+      resetCountdown(selection.message);
+
+      await wait(DETECTION_INTERVAL);
+      continue;
+    }
+
+    if (faceMoved(previousFace, face)) {
+      resetCountdown(
+        "Ask the participant to keep their head still."
+      );
+    }
+
+    if (stableSince === null) {
+      stableSince = performance.now();
+      previousFace = { ...face };
+    }
+
+    faceGuide.style.borderColor = "#c4f36a";
+
+    const elapsed =
+      (performance.now() - stableSince) / 1000;
+
+    const remaining = Math.max(
+      0,
+      COUNTDOWN_SECONDS - elapsed
+    );
+
+    countdownDisplay.textContent =
+      String(Math.max(1, Math.ceil(remaining)));
+
+    setCameraStatus(
+      "Face detected. Keep looking at the camera.",
+      "success"
+    );
+
+    setStatus(
+      `Capturing photo in ${Math.max(
+        1,
+        Math.ceil(remaining)
+      )}...`
+    );
+
+    if (remaining <= 0) {
+      countdownDisplay.textContent = "";
+
+      return await captureJpeg(face, frame);
+    }
+
+    await wait(DETECTION_INTERVAL);
+  }
+
+  return null;
+}
+
+// Convert camera errors into understandable messages.
+function getCameraError(error) {
+  switch (error.name) {
+    case "NotAllowedError":
+      return (
+        "Camera access was denied. " +
+        "Allow camera access in your browser and try again."
+      );
+
+    case "NotFoundError":
+      return (
+        "No camera was found. " +
+        "Connect a camera and try again."
+      );
+
+    case "NotReadableError":
+      return (
+        "The camera is unavailable. " +
+        "Close other applications using the camera."
+      );
+
+    default:
+      return error.message || "Camera capture failed.";
+  }
+}
+
+// Capture a new photo.
+captureFaceButton.addEventListener("click", async () => {
+  if (!participantConsent.checked) {
+    setStatus(
+      "Confirm participant consent before capturing a photo.",
+      "error"
+    );
+
+    return;
+  }
+
+  if (
+    captureInProgress ||
+    startInProgress ||
+    processingState === "running" ||
+    !backendAvailable
+  ) {
+    return;
+  }
+
+  captureInProgress = true;
+  cancelRequested = false;
+
+  resetPhoto();
+
+  cancelButton.hidden = false;
+  cancelButton.disabled = false;
+
+  setCameraStatus("Loading face detection...");
+  setStatus("Starting camera...");
+
+  updateButtons();
+
+  try {
+    await initializeFaceDetector();
+
+    if (cancelRequested) {
+      return;
+    }
+
+    if (!navigator.mediaDevices?.getUserMedia) {
+      throw new Error(
+        "Camera access requires localhost or HTTPS."
+      );
+    }
+
+    activeStream =
+      await navigator.mediaDevices.getUserMedia({
+        audio: false,
+
+        video: {
+          facingMode: "user",
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        },
+      });
+
+    if (
+      cancelRequested ||
+      !participantConsent.checked
+    ) {
+      return;
+    }
+
+    preview.srcObject = activeStream;
+
+    preview.hidden = false;
+    cameraContainer.hidden = false;
+
+    await preview.play();
+
+    resetCountdown(
+      "Position the participant's face inside the frame."
+    );
+
+    const image = await waitForCorrectFace();
+
+    if (
+      !image ||
+      cancelRequested ||
+      !participantConsent.checked
+    ) {
+      return;
+    }
+
+    stopCamera();
+
+    setCameraStatus("Saving captured photo...");
+    setStatus("Preparing photo preview...");
+
+    cancelButton.hidden = true;
+
+    const response = await fetch("/api/capture", {
+      method: "POST",
+
+      headers: {
+        "content-type": "image/jpeg",
+        "x-participant-consent": "true",
+      },
+
+      body: image,
+    });
+
+    const result = await response.json();
+
+    if (!response.ok) {
+      throw new Error(
+        result.error || "Could not save the photo."
+      );
+    }
+
+    if (
+      cancelRequested ||
+      !participantConsent.checked
+    ) {
+      return;
+    }
+
+    if (!result.sourceFace) {
+      throw new Error(
+        "The server did not return a saved photo."
+      );
+    }
+
+    liveSourceFace = result.sourceFace;
+
+    // Display the exact image uploaded to the backend.
+    showPhotoPreview(image);
+
+    setCameraStatus(
+      "Photo captured successfully.",
+      "success"
+    );
+
+    setStatus(
+      "Check the photo before starting the experience.",
+      "success"
+    );
+
+  } catch (error) {
+    resetPhoto();
+
+    setCameraStatus(
+      "Camera capture failed.",
+      "error"
+    );
+
+    setStatus(
+      getCameraError(error),
+      "error"
+    );
+
+  } finally {
+    stopCamera();
+
+    captureInProgress = false;
+
+    cancelButton.hidden = true;
+    cancelButton.disabled = false;
+
+    if (cancelRequested) {
+      resetPhoto();
+
+      setCameraStatus("Capture cancelled.");
+
+      setStatus(
+        participantConsent.checked
+          ? "Capture a new photo to continue."
+          : "Give participant consent to begin."
+      );
+    }
+
+    updateButtons();
+  }
 });
 
+// Cancel camera capture.
+cancelButton.addEventListener("click", () => {
+  cancelRequested = true;
+
+  stopCamera();
+
+  cancelButton.disabled = true;
+
+  setCameraStatus("Cancelling capture...");
+});
+
+// Update controls when consent changes.
+participantConsent.addEventListener("change", () => {
+  if (!participantConsent.checked) {
+    resetPhoto();
+
+    if (captureInProgress) {
+      cancelRequested = true;
+      stopCamera();
+    }
+
+    setCameraStatus(
+      "Waiting for participant consent."
+    );
+
+    setStatus(
+      "Give participant consent to begin."
+    );
+
+  } else {
+    setCameraStatus(
+      "Camera is ready to start."
+    );
+
+    setStatus(
+      "Consent confirmed. Capture a photo to continue.",
+      "success"
+    );
+  }
+
+  updateButtons();
+});
+
+// Start generating the personalized movie.
 startButton.addEventListener("click", async () => {
   if (!participantConsent.checked) {
-    statusElement.textContent = "Confirm participant consent before starting the experience.";
+    setStatus(
+      "Confirm participant consent first.",
+      "error"
+    );
+
     return;
   }
-  const faceMode = selectedFaceMode();
-  const sourceFace = faceMode === "live" ? liveSourceFace : sourceFaceSelect.value;
-  if (!sourceFace) {
-    statusElement.textContent = faceMode === "live"
-      ? "Capture a live photo before starting the experience."
-      : "Choose a saved face photo before starting the experience.";
+
+  if (!liveSourceFace) {
+    setStatus(
+      "Capture a photo before starting the experience.",
+      "error"
+    );
+
     return;
   }
-  const videoName = videoSelect.value || "movie.mp4";
-  const startTime = Number.parseFloat(clipStartInput.value);
-  const endTime = Number.parseFloat(clipEndInput.value);
-  if (!Number.isFinite(startTime) || !Number.isFinite(endTime) || startTime < 0 || endTime <= startTime) {
-    statusElement.textContent = "Set a valid scene range with an end later than its start.";
+
+  if (
+    captureInProgress ||
+    startInProgress ||
+    processingState === "running" ||
+    !backendAvailable
+  ) {
     return;
   }
-  const playbackTab = window.open("about:blank", "_blank");
-  if (!playbackTab) {
-    statusElement.textContent = "Allow pop-ups for this page so the film can open in its own tab.";
-    return;
-  }
-  playbackTab.document.title = "Preparing film playback";
-  playbackTab.document.body.textContent = "Preparing your film…";
-  startButton.disabled = true;
-  uploadVideoButton.disabled = true;
-  statusElement.textContent = `Preparing ${videoName}…`;
+
+  startInProgress = true;
+
+  setStatus(
+    "Starting the personalized cinema experience..."
+  );
+
+  updateButtons();
+
   try {
-    const processResponse = await fetch("/api/start", {
+    const response = await fetch("/api/start", {
       method: "POST",
-      headers: { "content-type": "application/json", "x-requested-json": "true" },
+
+      headers: {
+        "content-type": "application/json",
+      },
+
       body: JSON.stringify({
-        video: videoName,
-        startTime,
-        endTime,
-        overwrite: false,
-        sourceFace,
-        stitchFullVideo: true,
+        sourceFace: liveSourceFace,
         participantConsent: true,
       }),
     });
-    const processResult = await processResponse.json();
-    if (!processResponse.ok) {
-      throw new Error(processResult.error || `Could not start processing (${processResponse.status}).`);
+
+    const result = await response.json();
+
+    if (!response.ok) {
+      throw new Error(
+        result.error || "Could not start processing."
+      );
     }
-    localStorage.setItem("deepfake-selected-video", videoName);
-    const playbackUrl = `/video?file=${encodeURIComponent(videoName)}&experience=1&autoplayResult=${showVideoInput.checked}`;
-    playbackTab.location.href = playbackUrl;
-    statusElement.textContent = `Playing ${videoName} in the new tab while the full film is prepared…`;
-    await updateStatus();
+
+    processingState = result.state || "running";
+
+    setStatus(
+      "Movie generation started successfully.",
+      "success"
+    );
+
+    window.location.href = "/video";
+
   } catch (error) {
-    playbackTab.close();
-    statusElement.textContent = error.message;
-    startButton.disabled = processingState === "running";
-    uploadVideoButton.disabled = processingState === "running";
+    setStatus(
+      error.message,
+      "error"
+    );
+
+  } finally {
+    startInProgress = false;
+
+    updateButtons();
   }
 });
 
-loadVideoOptions();
-loadSourceFaces();
-updateFaceMode();
+// Initialize the application.
+preview.hidden = true;
+cameraContainer.hidden = true;
+cancelButton.hidden = true;
+photoContainer.hidden = true;
+
+participantConsent.checked = false;
+
+resetPhoto();
+
+setCameraStatus(
+  "Waiting for participant consent."
+);
+
+setStatus(
+  "Give participant consent to begin."
+);
+
+updateButtons();
 updateStatus();
+
 window.setInterval(updateStatus, 1000);
+
+// Release camera and preview resources when leaving.
+window.addEventListener("pagehide", () => {
+  cancelRequested = true;
+
+  stopCamera();
+  resetPhoto();
+
+  participantConsent.checked = false;
+});
+
+// Reset participant information when returning
+// through the browser's back button.
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted) {
+    window.location.reload();
+  }
+});
