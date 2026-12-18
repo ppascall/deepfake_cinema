@@ -10,3 +10,11 @@ output/*
 !output/.gitkeep
 models/*
 !models/.gitkeep
+e2e/node_modules/
+.env
+.env.local
+.env.*.local
+# Private media and model weights stay local
+e2e/test-results/
+.secrets/
+.runcrate-bridge-token
