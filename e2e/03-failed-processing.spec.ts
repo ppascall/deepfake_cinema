@@ -1,22 +1,20 @@
 import { expect, test } from "@playwright/test";
+import { giveConsentAndCapture, stubFaceDetection } from "./helpers";
 
-test("reports a failed remote job and resumes the original video", async ({ page }) => {
+test("reports a failed Runcrate job and offers a way back to setup", async ({ page }) => {
+  await stubFaceDetection(page);
   await page.goto("/");
-  await page.getByRole("checkbox", { name: /I agree to use this face image/ }).check();
-  await page.locator("#video-select").selectOption("failure.mp4");
-  await page.locator("#clip-start").fill("0.5");
-  await page.locator("#clip-end").fill("1.5");
+  await giveConsentAndCapture(page);
+  await page.getByRole("button", { name: "Start cinema experience" }).click();
 
-  const popupPromise = page.waitForEvent("popup");
-  await page.getByRole("button", { name: "Start experience" }).click();
-  const playback = await popupPromise;
+  await expect(page).toHaveURL(/\/video$/);
+  await expect(page.locator("#error-screen")).toBeVisible({ timeout: 60_000 });
+  await expect(page.locator("#video-logs")).toContainText("Mock processing failure");
+  await expect(page.locator("#playback-screen")).toBeHidden();
 
-  await expect(page.locator("#status")).toContainText("Processing failed", { timeout: 15_000 });
-  await expect(playback.locator("#video-status")).toContainText("Processing failed", { timeout: 10_000 });
-  const resumedState = await playback.locator("#live-video").evaluate((video: HTMLVideoElement) => ({
-    paused: video.paused,
-    source: video.currentSrc,
-  }));
-  expect(resumedState.source).toContain("/api/video?file=failure.mp4");
-  expect(resumedState.paused).toBe(false);
+  const output = await page.request.get("/api/output");
+  expect(output.status()).toBe(404);
+
+  await page.getByRole("link", { name: "Return to setup" }).click();
+  await expect(page.getByRole("heading", { name: "Prepare your next visitor." })).toBeVisible();
 });

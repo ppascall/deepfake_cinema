@@ -1,54 +1,42 @@
 import { expect, test } from "@playwright/test";
+import { stubFaceDetection } from "./helpers";
 
-test("consent, camera capture, upload, scene options, and processing log controls work", async ({ page }) => {
+test("consent gates the camera, capture can be cancelled and the Runcrate option is available", async ({ page }) => {
+  await stubFaceDetection(page);
   await page.goto("/");
-  await expect(page.getByRole("heading", { name: "Deepfake Cinema" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Prepare your next visitor." })).toBeVisible();
 
-  await page.getByRole("button", { name: "Start experience" }).click();
-  await expect(page.locator("#status")).toContainText("Confirm participant consent");
+  const capture = page.getByRole("button", { name: "Capture photo" });
+  const start = page.getByRole("button", { name: "Start cinema experience" });
+  await expect(capture).toBeDisabled();
+  await expect(start).toBeDisabled();
 
-  await page.getByRole("radio", { name: "Live camera" }).check();
-  await page.getByRole("button", { name: "Capture live photo" }).click();
-  await expect(page.locator("#status")).toContainText("Confirm participant consent");
+  const consent = page.getByRole("checkbox", { name: /Participant has given consent/ });
+  await expect(page.locator(".consent")).toContainText("Runcrate");
+  await consent.check();
+  await expect(capture).toBeEnabled();
+  await expect(start).toBeDisabled();
 
-  await page.getByRole("checkbox", { name: /I agree to use this face image/ }).check();
-  await page.getByRole("button", { name: "Start experience" }).click();
-  await expect(page.locator("#status")).toContainText("Capture a live photo before starting");
+  await capture.click();
+  await expect(page.getByRole("button", { name: "Cancel capture" })).toBeVisible();
+  await page.getByRole("button", { name: "Cancel capture" }).click();
+  await expect(page.locator("#camera-status")).toContainText("Capture cancelled");
+  await expect(start).toBeDisabled();
 
-  await page.getByRole("button", { name: "Capture live photo" }).click();
-  await expect(page.getByRole("button", { name: "Cancel" })).toBeVisible();
-  await page.getByRole("button", { name: "Cancel" }).click();
-  await expect(page.locator("#status")).toContainText("Capture cancelled.");
-  await expect(page.locator("#preview")).toBeHidden();
+  await capture.click();
+  await expect(page.locator("#camera-status")).toContainText("Photo captured successfully", { timeout: 20_000 });
+  await expect(page.locator("#captured-photo")).toBeVisible();
+  await expect(start).toBeEnabled();
 
-  await page.getByRole("button", { name: "Capture live photo" }).click();
-  await expect(page.locator("#camera-status")).toContainText("captured and saved locally", { timeout: 12_000 });
-  await expect(page.locator("#source-face-select")).toHaveValue(/^capture:face_/);
+  const shutdown = page.locator("#shutdown-after-job");
+  await expect(shutdown).not.toBeChecked();
+  await shutdown.check();
+  await expect(shutdown).toBeChecked();
+  await shutdown.uncheck();
 
-  await page.locator("#video-upload").setInputFiles({
-    name: "upload-smoke.mp4",
-    mimeType: "video/mp4",
-    buffer: Buffer.from("browser upload control test"),
-  });
-  await page.getByRole("button", { name: "Add selected video" }).click();
-  await expect(page.locator("#video-select")).toHaveValue("upload-smoke.mp4");
-  await expect(page.locator("#status")).toContainText("was added to the input folder");
-  await page.locator("#clip-end").fill("0.1");
-  await page.getByRole("button", { name: "Start experience" }).click();
-  await expect(page.locator("#status")).toContainText("Set a valid scene range");
-  await page.locator("#clip-start").fill("5");
-  await page.locator("#clip-end").fill("10");
-
-  await expect(page.locator("#show-video")).toBeChecked();
-  await page.locator("#show-video").uncheck();
-  await expect(page.locator("#show-video")).not.toBeChecked();
-  await page.locator("#show-video").check();
-
-  await expect(page.locator("#shutdown-after-job")).not.toBeChecked();
-  await page.locator("#shutdown-after-job").check();
-  await expect(page.locator("#shutdown-after-job")).toBeChecked();
-  await page.locator("#shutdown-after-job").uncheck();
-
-  await page.getByText("Processing log").click();
+  await page.getByText("Technical information & processing logs").click();
   await expect(page.locator("#logs")).toBeVisible();
+
+  await consent.uncheck();
+  await expect(start).toBeDisabled();
 });

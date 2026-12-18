@@ -18,6 +18,8 @@ module.exports = defineConfig({
     headless: true,
     permissions: ["camera"],
     launchOptions: {
+      // Playwright's bundled Chromium cannot decode H.264; point this at a full Chrome/Chromium to play the movie.
+      executablePath: process.env.E2E_BROWSER_PATH || undefined,
       args: ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream", "--autoplay-policy=no-user-gesture-required"],
     },
     screenshot: "only-on-failure",
@@ -28,7 +30,7 @@ module.exports = defineConfig({
     cwd: projectRoot,
     url: `http://127.0.0.1:${port}`,
     reuseExistingServer: false,
-    timeout: 180_000,
+    timeout: 600_000,
     gracefulShutdown: { signal: "SIGTERM", timeout: 5000 },
     stdout: "pipe",
     stderr: "pipe",

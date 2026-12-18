@@ -95,16 +95,17 @@ chmod +x scripts/start-with-runcrate.sh
 ```
 
 The script creates a private local bridge token file (ignored by Git), starts the bridge bound to Docker's local
-bridge gateway, and runs `docker compose up --build`. Open <http://localhost:3000>, select or capture a face,
-select a video and scene range, confirm consent, then choose **Start experience**. The browser shows the source
-film while processing; when ready it can play the stitched result. The bridge checks the instance state and waits
+bridge gateway, and runs `docker compose up --build`. Open <http://localhost:3000>, confirm participant consent,
+capture a photo, then choose **Start cinema experience**. The app shows a progress page while the deepfake scene is
+processed on the GPU, then plays the stitched film. The bridge checks the instance state and waits
 while it is deploying. If it is stopped or unavailable, start it yourself in Runcrate and retry.
 
-For a small end-to-end test, put a short authorized video at `input/test_clip.mp4`, select a short scene (for
-example 0-3 seconds), use a saved/captured face, confirm consent, and start the experience. Monitor the processing
-log. The result is downloaded to `output/` on the laptop. The host worker uploads the selected clip, selected face,
-processor source/dependency files, and required model files only; it does not upload the full source film when a
-scene range is selected. It removes its temporary remote job directory after processing.
+The app uses the fixed film `input/movie.mp4` (it must be longer than 100 seconds). Only the final scene, from
+1:40 to the end, is prepared as `output/clips/deepfake_scene.mp4`, processed remotely and stitched back after the
+untouched first 100 seconds. The result is downloaded to `output/` on the laptop. The host worker uploads that scene
+clip, the captured face, processor source/dependency files, and required model files only (models are cached on
+the instance after the first job); it does not upload the full film. It removes its temporary remote job directory
+after processing.
 
 The instance remains running and can continue to incur charges. Check GPU use with:
 
@@ -121,6 +122,17 @@ the existing Runcrate instance, valid model files at the paths below, and permis
 are required. The Docker image includes FFmpeg for scene extraction and stitching. The web app does not set up CLI
 authentication or create/restart instances. The instance must have internet access to install the CUDA runtime
 dependencies on its first job.
+
+### End-to-end tests
+
+`e2e/` runs the real Docker UI against a mocked, non-billable Runcrate bridge (no GPU instance is used):
+
+```bash
+cd e2e && npm ci && E2E_BROWSER_PATH=/usr/bin/chromium npx playwright test
+```
+
+`E2E_BROWSER_PATH` must point to a Chrome/Chromium that can play H.264 (Playwright's bundled Chromium cannot).
+Unit tests: `node --test frontend/server.test.js` and `python -m pytest tests`.
 
 ## Optional: NVIDIA CUDA inference
 
@@ -246,26 +258,18 @@ head turns and audio sync.
 
 ## Optional: consent-based installation web launcher
 
-The Docker web page is organized in order: choose an existing saved photo or **Live camera**, select the
-film, set the scene range, then set playback options. Existing photos include `input/person.jpg` and prior
-camera captures. In live mode, **Capture live photo** requests camera access, shows a preview and a
-three-second countdown, and saves one still locally in `output/captured_faces/`. After the participant
-affirms consent, **Start experience** opens the selected film in a separate tab and starts background
-processing and stitching.
+The Docker web page walks the operator through three steps: participant consent, **Capture photo** (camera
+preview with automatic face detection and a three-second countdown; one still is saved locally in
+`output/captured_faces/`), and **Start cinema experience**. A progress page then follows the processing log and plays
+the finished film. FFmpeg joins the original footage before 1:40 with the processed scene and keeps the original
+audio. Face detections are cached in `output/face_cache/`, so repeating the same scene is faster.
 
-FFmpeg replaces the selected interval in the full-length film, retaining the original footage before and
-after it and the original audio. Once the source playback ends and rendering is complete, the finished film
-starts from the beginning automatically (when that option is enabled).
-
-This is not frame-by-frame live replacement: if CPU rendering is still running when the first playback
-ends, the page waits and then replays the completed version. The photo is sent to this local server first.
-If Runcrate is configured, the selected face photo and video segment are then transferred to the remote GPU
-instance; otherwise processing stays local. Camera access is available from `localhost` or another HTTPS origin.
+The photo is sent to this local server first. If Runcrate is configured, the face photo and deepfake scene are
+then transferred to the remote GPU instance; otherwise processing stays local (CPU, or CUDA when the container
+is started with `DEEPFAKE_DEVICE=cuda`). Camera access is available from `localhost` or another HTTPS origin.
 The server also requires a consent marker on capture and processing requests.
 
-Output videos use timestamped filenames in `output/`, and the page serves the newest MP4. **Process
-selected range** remains available for an already-saved face, but the one-button installation flow always
-captures a fresh still.
+Output videos use timestamped filenames in `output/`, and the page serves the newest completed film.
 
 On Linux, run as your own user so the container can read your files and write the result into `output/`:
 
@@ -274,7 +278,7 @@ APP_UID="$(id -u)" APP_GID="$(id -g)" docker compose up --build
 ```
 
 On other systems, `docker compose up --build` uses UID/GID 1000 by default. When the image is ready, open
-<http://localhost:3000>. The page only listens on your machine; the input folder accepts UI video uploads, the
+<http://localhost:3000>. The page only listens on your machine; the input folder is read by the app, the
 model folder is mounted read-only, and generated files and captured faces are written to `output/`. Allow camera access in the
 browser to start the experience. Stop the service with `Ctrl+C` (or `docker compose down`).
 

@@ -1,223 +1,458 @@
+
 "use strict";
 
-const videoElement = document.querySelector("#live-video");
-const statusElement = document.querySelector("#video-status");
-const params = new URLSearchParams(window.location.search);
-const selectedVideo = params.get("file") || localStorage.getItem("deepfake-selected-video") || "movie.mp4";
-const experienceMode = params.get("experience") === "1";
-const autoplayResult = params.get("autoplayResult") !== "false";
-const transitionAtParameter = params.get("startAt");
-const transitionAt = Number(transitionAtParameter);
-const endAt = Number(params.get("endAt"));
-const transitionEnabled = experienceMode && transitionAtParameter !== null
-  && Number.isFinite(transitionAt) && transitionAt >= 0;
-let lastPreviewUrl = "";
-let lastStatusState = null;
-let sourcePlaybackEnded = false;
-let transitionWaiting = false;
-let outputIsReady = false;
-let transitionInProgress = false;
-let switchedToOutput = false;
-let segmentMode = false;
+// Screens
+const loadingScreen = document.querySelector("#loading-screen");
+const playbackScreen = document.querySelector("#playback-screen");
+const finishScreen = document.querySelector("#finish-screen");
+const errorScreen = document.querySelector("#error-screen");
 
-function setStatus(message) {
-  if (statusElement.textContent !== message) {
-    statusElement.textContent = message;
+// Video
+const videoElement = document.querySelector("#live-video");
+
+// Status and progress
+const statusElement = document.querySelector("#video-status");
+const progressLabel = document.querySelector("#progress-label");
+const progressPercentage = document.querySelector("#progress-percentage");
+const progressTrack = document.querySelector("#progress-track");
+const progressFill = document.querySelector("#progress-fill");
+const etaElement = document.querySelector("#eta");
+const logsElement = document.querySelector("#video-logs");
+const errorMessage = document.querySelector("#error-message");
+
+// Buttons
+const playButton = document.querySelector("#play-button");
+const fullscreenButton = document.querySelector("#fullscreen-button");
+const replayButton = document.querySelector("#replay-button");
+
+// Application state
+let movieLoaded = false;
+let isChecking = false;
+let pollTimer = null;
+
+// Switch between the different screens.
+function showScreen(screen) {
+  loadingScreen.hidden = screen !== loadingScreen;
+  playbackScreen.hidden = screen !== playbackScreen;
+  finishScreen.hidden = screen !== finishScreen;
+  errorScreen.hidden = screen !== errorScreen;
+}
+
+// Stop polling the backend.
+function stopPolling() {
+  if (pollTimer !== null) {
+    window.clearInterval(pollTimer);
+    pollTimer = null;
   }
 }
 
-function setSource(src) {
-  const normalizedSrc = new URL(src, window.location.href).toString();
-  if (lastPreviewUrl === normalizedSrc) {
+// Remove terminal formatting from processing logs.
+function cleanLog(log) {
+  return String(log).replace(
+    /\x1b\[[0-9;]*m/g,
+    ""
+  );
+}
+
+// Update the progress bar.
+function setProgress(percentage) {
+  const value = Math.max(
+    0,
+    Math.min(100, percentage)
+  );
+
+  progressFill.style.width = `${value}%`;
+
+  progressPercentage.textContent =
+    `${Math.floor(value)}%`;
+
+  progressTrack.setAttribute(
+    "aria-valuenow",
+    String(Math.floor(value))
+  );
+}
+
+// Extract progress information from the backend logs.
+function updateProgress(logs) {
+  const lines = logs
+    .map(cleanLog)
+    .join("\n")
+    .split("\n");
+
+  const latestProgress = [...lines]
+    .reverse()
+    .find((line) =>
+      /\[\s*\d+(?:\.\d+)?%\]/.test(line)
+    );
+
+  if (!latestProgress) {
+    progressLabel.textContent =
+      "Preparing deepfake...";
+
+    progressPercentage.textContent = "0%";
+
+    etaElement.textContent =
+      "Calculating remaining time...";
+
     return;
   }
-  lastPreviewUrl = normalizedSrc;
-  videoElement.src = src;
+
+  const percentageMatch =
+    latestProgress.match(
+      /\[\s*(\d+(?:\.\d+)?)%\]/
+    );
+
+  const frameMatch =
+    latestProgress.match(
+      /frame\s+(\d+)\/(\d+)/
+    );
+
+  const etaMatch =
+    latestProgress.match(
+      /ETA\s+(.+?)(?=\s+swapped|\s+cache|$)/
+    );
+
+  const percentage = percentageMatch
+    ? Number(percentageMatch[1])
+    : 0;
+
+  setProgress(percentage);
+
+  if (percentage >= 100) {
+    progressLabel.textContent =
+      "Finalizing movie...";
+
+    etaElement.textContent =
+      "Combining the video and original audio...";
+
+    return;
+  }
+
+  if (frameMatch) {
+    progressLabel.textContent =
+      `Processing frame ${frameMatch[1]} of ${frameMatch[2]}`;
+  } else {
+    progressLabel.textContent =
+      "Generating deepfake...";
+  }
+
+  if (etaMatch) {
+    etaElement.textContent =
+      `Estimated time remaining: ${etaMatch[1].trim()}`;
+  } else {
+    etaElement.textContent =
+      "Calculating remaining time...";
+  }
+}
+
+// Display technical logs.
+function updateLogs(logs) {
+  logsElement.textContent = logs.length
+    ? logs.map(cleanLog).join("\n")
+    : "Waiting for processing...";
+
+  logsElement.scrollTop =
+    logsElement.scrollHeight;
+}
+
+// Show a user-friendly error.
+function showError(message) {
+  stopPolling();
+
+  videoElement.pause();
+
+  showScreen(errorScreen);
+
+  errorMessage.textContent = message;
+
+  statusElement.textContent =
+    "The experience could not be completed.";
+
+  statusElement.className = "status error";
+}
+
+// Convert technical errors into useful instructions.
+function getErrorMessage(logs) {
+  const text = logs.map(cleanLog).join("\n");
+
+  if (/no face detected/i.test(text)) {
+    return (
+      "No face could be detected in the captured photo. " +
+      "Return to setup and capture a new, clear photo " +
+      "of the participant."
+    );
+  }
+
+  if (/model.*not found/i.test(text)) {
+    return (
+      "A required deepfake model is missing. " +
+      "Check the installation before trying again."
+    );
+  }
+
+  if (/video.*not found/i.test(text)) {
+    return (
+      "The cinema movie could not be found. " +
+      "Check the movie file and try again."
+    );
+  }
+
+  return (
+    "Something went wrong while generating the movie. " +
+    "Check the technical information below or return " +
+    "to setup and try again."
+  );
+}
+
+// Load the finished personalized movie.
+function loadMovie() {
+  if (movieLoaded) {
+    return;
+  }
+
+  movieLoaded = true;
+
+  stopPolling();
+
+  setProgress(100);
+
+  videoElement.src =
+    `/api/output?run=${Date.now()}`;
+
+  videoElement.hidden = false;
+  videoElement.loop = false;
+
+  showScreen(playbackScreen);
+
+  playButton.disabled = true;
+
+  statusElement.className = "status success";
+
+  statusElement.textContent =
+    "Movie generated successfully. Loading video...";
+
   videoElement.load();
 }
 
-function playSource() {
-  videoElement.play().catch(() => {
-    setStatus("Press play to start the film.");
-  });
-}
-
-async function switchToProcessedFilm() {
-  if (switchedToOutput || transitionInProgress || !outputIsReady) {
-    return;
-  }
-  switchedToOutput = true;
-  transitionInProgress = true;
-  const resumePlayback = !videoElement.paused || transitionWaiting;
-  transitionWaiting = false;
-  const cutTime = transitionAt;
-  setSource(segmentMode ? `/api/segment?run=${Date.now()}` : `/api/output?run=${Date.now()}`);
-  const onMetadata = () => {
-    videoElement.removeEventListener("loadedmetadata", onMetadata);
-    if (segmentMode) {
-      videoElement.currentTime = 0;
-      setStatus("Switched to the processed scene; the deepfaked scene is playing.");
-    } else {
-      videoElement.currentTime = Math.min(cutTime, Math.max(videoElement.duration - 0.05, 0));
-      setStatus("Switched to the processed scene; the stitched film is playing.");
-    }
-    if (autoplayResult && resumePlayback) {
-      playSource();
-    } else if (autoplayResult && !experienceMode) {
-      playSource();
-    } else if (!autoplayResult) {
-      setStatus("The processed scene is ready at the cut. Press play to continue.");
-    }
-    transitionInProgress = false;
-  };
-  videoElement.addEventListener("loadedmetadata", onMetadata);
-  if (videoElement.readyState >= HTMLMediaElement.HAVE_METADATA) {
-    onMetadata();
-  }
-}
-
-function returnToOriginalFilm() {
-  setSource(`/api/video?file=${encodeURIComponent(selectedVideo)}&run=${Date.now()}`);
-  const onMetadata = () => {
-    videoElement.removeEventListener("loadedmetadata", onMetadata);
-    videoElement.currentTime = Math.min(endAt, Math.max(videoElement.duration - 0.05, 0));
-    setStatus("Back to the original film after the processed scene.");
-    playSource();
-  };
-  videoElement.addEventListener("loadedmetadata", onMetadata);
-}
-
-function checkTransitionBoundary() {
-  if (!experienceMode || !transitionEnabled || switchedToOutput || transitionInProgress
-      || lastPreviewUrl.includes("/api/output")) {
-    return;
-  }
-  if (videoElement.currentTime + 0.05 < transitionAt) {
-    return;
-  }
-  videoElement.pause();
-  videoElement.currentTime = transitionAt;
-  if (outputIsReady) {
-    void switchToProcessedFilm();
-  } else {
-    transitionWaiting = true;
-    setStatus("The selected scene starts here. Holding at the cut until the processed scene is ready…");
-  }
-}
-
+// Retrieve the current backend status.
 async function refreshPreview() {
+  if (isChecking || movieLoaded) {
+    return;
+  }
+
+  isChecking = true;
+
   try {
-    const response = await fetch("/api/status", { cache: "no-store" });
+    const response = await fetch("/api/status", {
+      cache: "no-store",
+    });
+
     if (!response.ok) {
-      throw new Error(`Status error (${response.status}).`);
+      throw new Error(
+        `Status request failed (${response.status}).`
+      );
     }
+
     const status = await response.json();
-    const nextState = status.state;
 
-    if (nextState === "succeeded") {
-      segmentMode = Boolean(status.segmentReady) && Number.isFinite(endAt) && endAt > transitionAt;
-      outputIsReady = segmentMode || !status.stitching;
-      if (!outputIsReady && !(experienceMode && transitionEnabled)) {
-        setStatus("Building the complete film…");
-        lastStatusState = nextState;
-        return;
-      }
-      if (experienceMode && transitionEnabled) {
-        if (!lastPreviewUrl) {
-          setSource(`/api/video?file=${encodeURIComponent(selectedVideo)}`);
-          playSource();
-        }
-        if (switchedToOutput) {
-          // The processed film is already loaded; reloading it here would restart it at the cut.
-        } else if (transitionWaiting || videoElement.currentTime + 0.05 >= transitionAt) {
-          await switchToProcessedFilm();
-        } else {
-          setStatus(`Playing the original film until ${transitionAt}s; the processed scene is ready.`);
-        }
-      } else if (!experienceMode || sourcePlaybackEnded) {
-        const outputIsCurrent = lastPreviewUrl.includes("/api/output");
-        if (!outputIsCurrent) {
-          setSource(`/api/output?run=${Date.now()}`);
-        }
-        setStatus("The complete stitched film is ready.");
-        if (autoplayResult && !outputIsCurrent) {
-          playSource();
-        }
-      } else {
-        if (!lastPreviewUrl) {
-          setSource(`/api/video?file=${encodeURIComponent(selectedVideo)}`);
-          playSource();
-        }
-        setStatus("Render complete. The finished film will start after this playback ends.");
-      }
-      lastStatusState = nextState;
-      return;
-    }
+    const logs = Array.isArray(status.logs)
+      ? status.logs
+      : [];
 
-    if (nextState === "failed") {
-      if (transitionWaiting) {
-        transitionWaiting = false;
-        playSource();
-      }
-      setStatus("Processing failed. The source film is still available; check the setup page log.");
-      lastStatusState = nextState;
-      return;
+    updateLogs(logs);
+
+    switch (status.state) {
+      case "idle":
+        showError(
+          "No cinema experience has been started. " +
+          "Return to setup to begin."
+        );
+
+        break;
+
+      case "running":
+        showScreen(loadingScreen);
+
+        updateProgress(logs);
+
+        statusElement.className = "status";
+
+        statusElement.textContent =
+          "The personalized movie is being prepared.";
+
+        break;
+
+      case "succeeded":
+        loadMovie();
+
+        break;
+
+      case "failed":
+        showError(getErrorMessage(logs));
+
+        break;
+
+      default:
+        statusElement.textContent =
+          "Waiting for the cinema experience...";
+
+        break;
     }
 
-    if (nextState === "running") {
-      if (lastStatusState !== "running" && !lastPreviewUrl.includes("/api/video")) {
-        setSource(`/api/video?file=${encodeURIComponent(selectedVideo)}`);
-        playSource();
-      }
-      setStatus(experienceMode
-        ? `Playing the original film. It will switch to the processed scene at ${transitionEnabled ? `${transitionAt}s` : "the selected scene"} once ready.`
-        : "Processing selected frames; previewing the source clip in real time.");
-      lastStatusState = nextState;
-      return;
-    }
-
-    if (lastStatusState !== "idle" && !lastPreviewUrl) {
-      setSource(`/api/video?file=${encodeURIComponent(selectedVideo)}`);
-    }
-    if (lastStatusState !== "idle") {
-      playSource();
-    }
-    setStatus(experienceMode
-      ? "Your film is ready to play. Processing starts when the setup page launches the experience."
-      : "Previewing the selected source video.");
-    lastStatusState = "idle";
   } catch (error) {
-    setStatus(error.message);
+    statusElement.className = "status error";
+
+    statusElement.textContent =
+      "Connection interrupted. Trying to reconnect...";
+
+  } finally {
+    isChecking = false;
   }
 }
 
-localStorage.setItem("deepfake-selected-video", selectedVideo);
-videoElement.addEventListener("error", () => {
-  if (outputIsReady && experienceMode && transitionEnabled
-      && (lastPreviewUrl.includes("/api/output") || lastPreviewUrl.includes("/api/segment"))) {
-    transitionWaiting = false;
-    transitionInProgress = false;
-    switchedToOutput = false;
-    setSource(`/api/video?file=${encodeURIComponent(selectedVideo)}`);
-    setStatus("The processed video could not be loaded yet. Retrying the handoff at the selected scene…");
-    playSource();
-    return;
+// Play or resume the movie.
+async function playMovie() {
+  try {
+    await videoElement.play();
+
+    statusElement.className = "status";
+
+    statusElement.textContent =
+      "Cinema experience in progress.";
+
+  } catch (error) {
+    statusElement.className = "status error";
+
+    statusElement.textContent =
+      "Playback could not start. Please try again.";
   }
-  setStatus("The selected clip could not be loaded. Pick an MP4 from the input folder.");
-});
-videoElement.addEventListener("timeupdate", checkTransitionBoundary);
-videoElement.addEventListener("ended", () => {
-  if (segmentMode && lastPreviewUrl.includes("/api/segment")) {
-    returnToOriginalFilm();
-    return;
-  }
-  sourcePlaybackEnded = true;
-  if (experienceMode && transitionEnabled && outputIsReady) {
-    void switchToProcessedFilm();
+}
+
+// Play button.
+playButton.addEventListener("click", async () => {
+  if (videoElement.paused) {
+    await playMovie();
   } else {
-    void refreshPreview();
+    videoElement.pause();
   }
 });
+
+// Fullscreen button.
+fullscreenButton.addEventListener("click", async () => {
+  try {
+    if (document.fullscreenElement) {
+      await document.exitFullscreen();
+
+    } else if (videoElement.requestFullscreen) {
+      await videoElement.requestFullscreen();
+
+    } else if (videoElement.webkitEnterFullscreen) {
+      videoElement.webkitEnterFullscreen();
+
+    } else {
+      throw new Error("Fullscreen is unavailable.");
+    }
+
+  } catch (error) {
+    statusElement.textContent =
+      "Fullscreen is not available in this browser.";
+  }
+});
+
+// Update fullscreen button text.
+document.addEventListener("fullscreenchange", () => {
+  fullscreenButton.textContent =
+    document.fullscreenElement
+      ? "Exit fullscreen"
+      : "Fullscreen";
+});
+
+// Replay the same personalized movie.
+replayButton.addEventListener("click", async () => {
+  showScreen(playbackScreen);
+
+  videoElement.currentTime = 0;
+
+  await playMovie();
+});
+
+// Movie is ready for playback.
+videoElement.addEventListener("loadeddata", () => {
+  playButton.disabled = false;
+
+  statusElement.className = "status success";
+
+  statusElement.textContent =
+    "The movie is ready. Press play to begin.";
+});
+
+// Update controls while playing.
+videoElement.addEventListener("play", () => {
+  playButton.textContent = "Pause movie";
+
+  statusElement.className = "status";
+
+  statusElement.textContent =
+    "Cinema experience in progress.";
+});
+
+// Update controls when paused.
+videoElement.addEventListener("pause", () => {
+  playButton.textContent = "Play movie";
+
+  if (!videoElement.ended && movieLoaded) {
+    statusElement.textContent =
+      "Movie paused.";
+  }
+});
+
+// Show the finish screen when playback ends.
+videoElement.addEventListener("ended", async () => {
+  if (document.fullscreenElement) {
+    try {
+      await document.exitFullscreen();
+    } catch (error) {
+      // Continue even if fullscreen cannot be closed.
+    }
+  }
+
+  playButton.textContent = "Play movie";
+
+  showScreen(finishScreen);
+
+  statusElement.className = "status success";
+
+  statusElement.textContent =
+    "Cinema experience completed successfully.";
+});
+
+// Handle playback errors.
+videoElement.addEventListener("error", () => {
+  showError(
+    "The personalized movie could not be loaded. " +
+    "Return to setup and check the installation."
+  );
+});
+
+// Stop polling when leaving the page.
+window.addEventListener("pagehide", stopPolling);
+
+// Initialize the application.
+videoElement.hidden = true;
+videoElement.loop = false;
+
+playButton.disabled = true;
+
+showScreen(loadingScreen);
+
+setProgress(0);
+
+statusElement.textContent =
+  "Preparing your cinema experience...";
+
+pollTimer = window.setInterval(
+  refreshPreview,
+  1000
+);
 
 refreshPreview();
-window.setInterval(refreshPreview, 1000);

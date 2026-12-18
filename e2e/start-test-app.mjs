@@ -32,22 +32,23 @@ function run(command, args, options = {}) {
 }
 
 async function createTestVideos() {
-  const videoPath = path.join(inputDir, "test-source.mp4");
+  // The app uses one fixed movie whose deepfake scene starts at 100 seconds.
   run("ffmpeg", [
     "-hide_banner", "-loglevel", "error", "-y",
-    "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=15",
-    "-t", "8", "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", videoPath,
-  ]);
-  await copyFile(videoPath, path.join(inputDir, "failure.mp4"));
-  run("ffmpeg", [
-    "-hide_banner", "-loglevel", "error", "-y",
-    "-f", "lavfi", "-i", "color=c=gray:s=256x256",
-    "-frames:v", "1", path.join(inputDir, "person.jpg"),
+    "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10",
+    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100",
+    "-t", "108", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+    "-c:a", "aac", "-shortest", path.join(inputDir, "movie.mp4"),
   ]);
 }
 
 function createMockBridge(bridgeToken) {
   const jobs = new Map();
+  let jobCount = 0;
+  // Jobs are numbered in submission order; the specs rely on job 2 being the failing one.
+  const failingJobs = new Set(
+    (process.env.E2E_FAIL_JOBS || "2").split(",").map(Number),
+  );
   return createServer((request, response) => {
     response.setHeader("content-type", "application/json; charset=utf-8");
     response.setHeader("cache-control", "no-store");
@@ -70,8 +71,9 @@ function createMockBridge(bridgeToken) {
           response.end(JSON.stringify({ error: "Invalid JSON" }));
           return;
         }
-        if (body.instance !== "e2e-mock" || typeof body.video !== "string"
-            || typeof body.output !== "string") {
+        if (body.instance !== "e2e-mock" || body.video !== "output/clips/deepfake_scene.mp4"
+            || typeof body.sourceFace !== "string" || typeof body.output !== "string"
+            || body.maxSeconds !== 0) {
           response.writeHead(400);
           response.end(JSON.stringify({ error: "Unexpected test job configuration." }));
           return;
@@ -81,14 +83,18 @@ function createMockBridge(bridgeToken) {
           id: jobId,
           state: "running",
           exitCode: null,
-          logs: ["Mock GPU job accepted.", "Processing selected test scene..."],
+          logs: [
+            "Mock GPU job accepted.",
+            "[ 40.0%] frame 40/100 ETA 00:03 swapped 40",
+          ],
         };
         jobs.set(jobId, job);
         response.writeHead(202);
         response.end(JSON.stringify({ jobId, state: job.state }));
-        const delay = path.basename(body.video).includes("failure") ? 1000 : 3500;
+        jobCount += 1;
+        const shouldFail = failingJobs.has(jobCount);
         setTimeout(async () => {
-          if (path.basename(body.video).includes("failure")) {
+          if (shouldFail) {
             job.state = "failed";
             job.exitCode = 2;
             job.logs.push("Mock processing failure for the failure-path test.");
@@ -119,7 +125,7 @@ function createMockBridge(bridgeToken) {
             job.exitCode = 2;
             job.logs.push(`Mock media processing failed: ${error.message}`);
           }
-        }, delay);
+        }, shouldFail ? 1000 : 3500);
       });
       return;
     }
